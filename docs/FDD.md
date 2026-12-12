@@ -1,7 +1,7 @@
 ### FDD: Sistema de Webhooks de Notificação de Pedidos
 
-Versão: 1.0 (rascunho para implementação)
-Data: após a reunião técnica de quinta-feira, 09:00 (a transcrição não registra a data do calendário)
+Versão: 1.0 (rascunho para implementação)  
+Data: após a reunião técnica de quinta-feira, 09:00 (a transcrição não registra a data do calendário)  
 Responsável: Larissa (Tech Lead), que se comprometeu a abrir o documento de design ([09:50] Larissa)
 
 Documentos relacionados: [PRD](PRD.md) · [RFC](RFC.md) · [ADRs](adrs/README.md) · [Tracker](TRACKER.md) · fonte: [TRANSCRICAO.md](../TRANSCRICAO.md)

@@ -1,7 +1,7 @@
 ### PRD: Order Management System (OMS) Sistema de Webhooks de Notificação de Pedidos
 
-Versão: 1.0
-Data: após a reunião técnica de quinta-feira, 09:00 (a transcrição não registra a data do calendário)
+Versão: 1.0  
+Data: após a reunião técnica de quinta-feira, 09:00 (a transcrição não registra a data do calendário)  
 Responsável: Marcos (PM)
 
 Documentos relacionados: [RFC](RFC.md) (proposta técnica) · [FDD](FDD.md) (implementação) · [ADRs](adrs/README.md) (decisões) · [Tracker](TRACKER.md) (rastreabilidade) · fonte: [TRANSCRICAO.md](../TRANSCRICAO.md)
