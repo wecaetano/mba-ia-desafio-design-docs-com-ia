@@ -1,0 +1,565 @@
+{
+  "meta": {
+    "product_or_system": "Order Management System (OMS)",
+    "feature_name": "Sistema de Webhooks de Notificação de Pedidos",
+    "fdd_owner": "Larissa (Tech Lead)",
+    "version": "1.0"
+  },
+  "context": {
+    "technical_motivation": "Clientes B2B descobrem mudanças de status por polling em GET /orders. A feature troca o polling por webhooks outbound disparados a cada mudança de status. A mudança ocorre em OrderService.changeStatus, num único prisma.$transaction que valida a transição, mexe no estoque, atualiza orders e grava order_status_history; chamar HTTP dentro dessa transação está descartado.",
+    "fit_with_hld": "Não há HLD formal no repositório. A feature acrescenta o módulo src/modules/webhooks à API Express (/api/v1, src/app.ts) e um segundo processo Node (src/worker.ts). Integração: changeStatus chama publishWebhookEvent(tx, ...) após orderStatusHistory.create; erros estendem AppError (src/shared/errors); error.middleware.ts sem alteração; authenticate e requireRole('ADMIN') de src/middlewares/auth.middleware.ts; validate() com schemas Zod; rotas registradas em src/routes/index.ts e dependências em buildControllers (src/app.ts); worker usa createPrismaClient() de src/config/database.ts e segue o bootstrap de src/server.ts; novos modelos em prisma/schema.prisma; tests/setup.ts precisa limpar as tabelas novas antes de customers.",
+    "actors": [
+      "Usuário autenticado que representa o cliente (gerencia webhooks)",
+      "Administrador com role ADMIN (reprocessa DLQ)",
+      "OrderService.changeStatus (produtor dos eventos)",
+      "Worker em processo separado (consome a outbox e entrega)",
+      "Endpoint HTTPS do cliente (destino)"
+    ],
+    "assumptions": [
+      "O payload nunca chega perto de 64KB",
+      "Existe um único worker em execução",
+      "Os clientes aceitam at-least-once e deduplicam",
+      "Cada customer tem poucos webhooks, permitindo filtrar events em memória (hipótese)"
+    ],
+    "constraints": [
+      "Sem infraestrutura nem biblioteca nova",
+      "A transação de changeStatus já é pesada",
+      "error.middleware.ts não deve mudar",
+      "Assinatura publishWebhookEvent(tx, order, fromStatus, toStatus) decidida",
+      "IDs UUID",
+      "URL de webhook somente HTTPS"
+    ]
+  },
+  "technical_objectives": [
+    {
+      "objective": "Latência da primeira tentativa de entrega",
+      "measure_or_invariant": "Menos de 10 segundos após o commit, com até 2 segundos de polling; vale com o worker livre"
+    },
+    {
+      "objective": "Atomicidade",
+      "measure_or_invariant": "Existe evento na outbox se e somente se a mudança de status commitou"
+    },
+    {
+      "objective": "Política de reentrega",
+      "measure_or_invariant": "1 envio e 5 retries (1m, 5m, 30m, 2h, 12h), depois DLQ"
+    },
+    {
+      "objective": "Timeout por chamada",
+      "measure_or_invariant": "10 segundos"
+    },
+    {
+      "objective": "Tamanho do payload",
+      "measure_or_invariant": "Nenhuma entrega acima de 64KB; erro sem truncar"
+    },
+    {
+      "objective": "Autenticidade",
+      "measure_or_invariant": "100 por cento das entregas assinadas com HMAC-SHA256"
+    },
+    {
+      "objective": "Isolamento",
+      "measure_or_invariant": "Reiniciar a API não interrompe a entrega"
+    },
+    {
+      "objective": "Zero dependência nova",
+      "measure_or_invariant": "Nenhum pacote novo em package.json"
+    }
+  ],
+  "scope": {
+    "included": [
+      "CRUD de configuração de webhooks por customer com filtro de status",
+      "Rotação de secret com grace period de 24 horas",
+      "Publicação transacional na outbox a partir de changeStatus",
+      "Worker separado com polling de 2 segundos, retry, DLQ e replay admin",
+      "Histórico das últimas 100 entregas por webhook"
+    ],
+    "excluded": [
+      "Webhooks inbound",
+      "Email ao cliente quando o webhook falha (próxima fase)",
+      "Dashboard visual (time de frontend)",
+      "Rate limiting de envio (observar e decidir depois)",
+      "Múltiplos workers e ordenação global",
+      "Arquivamento de linhas entregues",
+      "Restringir o CRUD por role ou vínculo usuário-customer",
+      "Itens do pedido no payload",
+      "Publicação na criação do pedido (não discutida)"
+    ]
+  },
+  "detailed_flows": {
+    "main_flow": [
+      "PATCH /api/v1/orders/:id/status: changeStatus valida a transição, mexe no estoque, atualiza orders e grava order_status_history",
+      "Na mesma transação, publishWebhookEvent busca webhooks ativos do customer inscritos no novo status e grava o evento renderizado (snapshot) na webhook_outbox como PENDING",
+      "Commit; a resposta ao usuário não muda",
+      "Em até 2 segundos, o worker reivindica atomicamente o lote de pendentes mais antigos",
+      "Para cada linha, valida webhook ativo, secret presente e payload até 64KB",
+      "Assina o corpo com HMAC-SHA256 e faz POST HTTPS com timeout de 10 segundos",
+      "Resposta 2xx: linha DELIVERED e tentativa registrada em webhook_deliveries"
+    ],
+    "alternative_flows": [
+      "Nenhum webhook inscrito: nada é gravado",
+      "Falha na gravação da outbox: rollback de toda a mudança de status",
+      "Falha transitória (timeout, rede, não-2xx): retry com backoff 1m, 5m, 30m, 2h, 12h",
+      "Retries esgotados: DLQ com payload, motivo e timestamp; linha FAILED (hipótese, RFC D7)",
+      "Falha permanente (payload acima de 64KB, sem secret, webhook inativo): DLQ direto sem retry (hipótese, RFC D5)",
+      "Replay por ADMIN: linha volta a PENDING com o mesmo event_id e auditoria do usuário",
+      "Rotação de secret: anterior válida por 24 horas; duas assinaturas em X-Signature nesse período (hipótese, RFC D2)",
+      "Worker reiniciado: linhas PROCESSING voltam a PENDING (hipótese)"
+    ],
+    "diagrams": [
+      "Estados da outbox: PENDING para PROCESSING; PROCESSING para DELIVERED, PENDING (retry ou recuperação) ou FAILED; FAILED para PENDING no replay",
+      "Sequência da publicação dentro de changeStatus (FDD seção 4.2)",
+      "Fluxo do worker: tick de 2 segundos, reivindicação, validação, envio, retry ou DLQ (FDD seção 4.3)"
+    ]
+  },
+  "public_contracts": [
+    {
+      "name": "Publicação do evento",
+      "kind": "function",
+      "signature_or_route": "publishWebhookEvent(tx: Prisma.TransactionClient, order: Order, fromStatus: OrderStatus, toStatus: OrderStatus): Promise<void>",
+      "request_example": {
+        "tx": "TxClient da transação de changeStatus",
+        "order": { "id": "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9", "orderNumber": "ORD-000123", "customerId": "3f8a1c2e-5b6d-4e7f-9a0b-1c2d3e4f5a6b", "totalCents": 18000 },
+        "fromStatus": "PROCESSING",
+        "toStatus": "SHIPPED"
+      },
+      "status_semantics": [
+        "Sem retorno; não grava nada se nenhum webhook estiver inscrito",
+        "Qualquer exceção propaga e desfaz a transação do chamador"
+      ],
+      "versioning": "Contrato interno do monorepo"
+    },
+    {
+      "name": "Cadastrar webhook",
+      "kind": "http_endpoint",
+      "signature_or_route": "/api/v1/customers/:customerId/webhooks",
+      "method": "POST",
+      "request_example": {
+        "url": "https://integracao.atlascomercial.example/webhooks/pedidos",
+        "events": ["SHIPPED", "DELIVERED"]
+      },
+      "response_example": {
+        "id": "9b2e4d6f-1a3c-4b5d-8e7f-0a1b2c3d4e5f",
+        "customerId": "3f8a1c2e-5b6d-4e7f-9a0b-1c2d3e4f5a6b",
+        "url": "https://integracao.atlascomercial.example/webhooks/pedidos",
+        "events": ["SHIPPED", "DELIVERED"],
+        "active": true,
+        "secret": "4b1f0c9e7a2d5f3e8c6b1a0d9e7f2c4b5a3d1e0f9c8b7a6d5e4f3a2b1c0d9e8f",
+        "createdAt": "2026-11-03T13:05:12.481Z",
+        "updatedAt": "2026-11-03T13:05:12.481Z"
+      },
+      "headers_semantics": [
+        "Authorization: Bearer JWT obrigatório"
+      ],
+      "status_semantics": [
+        "201: criado; secret exibida só aqui e na rotação",
+        "400 VALIDATION_ERROR: URL não HTTPS ou events inválido (detalhe WEBHOOK_INVALID_URL ou WEBHOOK_INVALID_EVENTS); PENDING recusado",
+        "401 UNAUTHORIZED",
+        "404 WEBHOOK_CUSTOMER_NOT_FOUND (hipótese)"
+      ],
+      "limits": {
+        "rate": "Sem rate limiting nesta fase",
+        "payload_size": "Corpo JSON até 1MB (express.json em src/app.ts)"
+      },
+      "versioning": "Prefixo /api/v1; customer no path validado pelo responsável do projeto"
+    },
+    {
+      "name": "Listar webhooks de um customer",
+      "kind": "http_endpoint",
+      "signature_or_route": "/api/v1/customers/:customerId/webhooks?page=1&pageSize=20",
+      "method": "GET",
+      "response_example": {
+        "data": [
+          {
+            "id": "9b2e4d6f-1a3c-4b5d-8e7f-0a1b2c3d4e5f",
+            "customerId": "3f8a1c2e-5b6d-4e7f-9a0b-1c2d3e4f5a6b",
+            "url": "https://integracao.atlascomercial.example/webhooks/pedidos",
+            "events": ["SHIPPED", "DELIVERED"],
+            "active": true,
+            "secretRotationInProgress": false,
+            "createdAt": "2026-11-03T13:05:12.481Z",
+            "updatedAt": "2026-11-03T13:05:12.481Z"
+          }
+        ],
+        "pagination": { "page": 1, "pageSize": 20, "total": 1, "totalPages": 1 }
+      },
+      "headers_semantics": [
+        "Authorization: Bearer JWT obrigatório"
+      ],
+      "status_semantics": [
+        "200: lista (pode ser vazia), sem a secret (hipótese)",
+        "401 UNAUTHORIZED",
+        "404 WEBHOOK_CUSTOMER_NOT_FOUND (hipótese)"
+      ],
+      "limits": {
+        "rate": "Sem rate limiting nesta fase"
+      },
+      "versioning": "Prefixo /api/v1"
+    },
+    {
+      "name": "Editar webhook",
+      "kind": "http_endpoint",
+      "signature_or_route": "/api/v1/webhooks/:id",
+      "method": "PATCH",
+      "request_example": {
+        "events": ["PAID", "SHIPPED", "DELIVERED", "CANCELLED"],
+        "active": true
+      },
+      "response_example": {
+        "id": "9b2e4d6f-1a3c-4b5d-8e7f-0a1b2c3d4e5f",
+        "events": ["PAID", "SHIPPED", "DELIVERED", "CANCELLED"],
+        "active": true,
+        "secretRotationInProgress": false,
+        "updatedAt": "2026-11-03T16:40:02.117Z"
+      },
+      "headers_semantics": [
+        "Authorization: Bearer JWT obrigatório"
+      ],
+      "status_semantics": [
+        "200: atualizado; vale para eventos futuros",
+        "400 VALIDATION_ERROR com WEBHOOK_INVALID_URL ou WEBHOOK_INVALID_EVENTS",
+        "401 UNAUTHORIZED",
+        "404 WEBHOOK_NOT_FOUND"
+      ],
+      "limits": {
+        "rate": "Sem rate limiting nesta fase",
+        "payload_size": "Corpo JSON até 1MB"
+      },
+      "versioning": "Prefixo /api/v1; path proposto (hipótese)"
+    },
+    {
+      "name": "Remover webhook",
+      "kind": "http_endpoint",
+      "signature_or_route": "/api/v1/webhooks/:id",
+      "method": "DELETE",
+      "headers_semantics": [
+        "Authorization: Bearer JWT obrigatório"
+      ],
+      "status_semantics": [
+        "204: removido, sem corpo; remoção lógica e pendentes para a DLQ como WEBHOOK_INACTIVE (hipótese)",
+        "401 UNAUTHORIZED",
+        "404 WEBHOOK_NOT_FOUND"
+      ],
+      "limits": {
+        "rate": "Sem rate limiting nesta fase"
+      },
+      "versioning": "Prefixo /api/v1; path proposto (hipótese)"
+    },
+    {
+      "name": "Histórico de entregas",
+      "kind": "http_endpoint",
+      "signature_or_route": "/api/v1/webhooks/:id/deliveries",
+      "method": "GET",
+      "response_example": {
+        "data": [
+          {
+            "id": "c1d2e3f4-a5b6-4c7d-8e9f-0a1b2c3d4e5f",
+            "eventId": "7f1c2a9e-3b4d-4e5f-8a6b-1c2d3e4f5a6b",
+            "attempt": 2,
+            "success": true,
+            "responseStatus": 200,
+            "responseBody": "{\"received\":true}",
+            "durationMs": 184,
+            "createdAt": "2026-11-03T14:33:07.402Z"
+          }
+        ]
+      },
+      "headers_semantics": [
+        "Authorization: Bearer JWT obrigatório"
+      ],
+      "status_semantics": [
+        "200: últimas 100 tentativas, mais recentes primeiro; responseBody truncado em 4KB (hipótese)",
+        "401 UNAUTHORIZED",
+        "404 WEBHOOK_NOT_FOUND"
+      ],
+      "limits": {
+        "rate": "Sem rate limiting nesta fase"
+      },
+      "versioning": "Prefixo /api/v1"
+    },
+    {
+      "name": "Rotacionar secret",
+      "kind": "http_endpoint",
+      "signature_or_route": "/api/v1/webhooks/:id/rotate-secret",
+      "method": "POST",
+      "response_example": {
+        "id": "9b2e4d6f-1a3c-4b5d-8e7f-0a1b2c3d4e5f",
+        "secret": "e9d8c7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8",
+        "previousSecretExpiresAt": "2026-11-04T15:00:00.000Z"
+      },
+      "headers_semantics": [
+        "Authorization: Bearer JWT obrigatório"
+      ],
+      "status_semantics": [
+        "200: rotacionada, inclusive dentro do grace period anterior (hipótese); anterior válida por 24 horas",
+        "401 UNAUTHORIZED",
+        "404 WEBHOOK_NOT_FOUND"
+      ],
+      "limits": {
+        "rate": "Sem rate limiting nesta fase"
+      },
+      "versioning": "Prefixo /api/v1; path proposto (hipótese)"
+    },
+    {
+      "name": "Replay de evento da DLQ",
+      "kind": "http_endpoint",
+      "signature_or_route": "/api/v1/admin/webhooks/dead-letter/:id/replay",
+      "method": "POST",
+      "response_example": {
+        "deadLetterId": "d4e5f6a7-b8c9-4d0e-1f2a-3b4c5d6e7f8a",
+        "eventId": "7f1c2a9e-3b4d-4e5f-8a6b-1c2d3e4f5a6b",
+        "webhookId": "9b2e4d6f-1a3c-4b5d-8e7f-0a1b2c3d4e5f",
+        "outboxStatus": "PENDING",
+        "replayedAt": "2026-11-04T09:12:44.903Z",
+        "replayedById": "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+      },
+      "headers_semantics": [
+        "Authorization: Bearer JWT com role ADMIN"
+      ],
+      "status_semantics": [
+        "202: reenfileirado, entrega assíncrona (hipótese)",
+        "401 UNAUTHORIZED",
+        "403 FORBIDDEN: usuário não é ADMIN",
+        "404 WEBHOOK_DEAD_LETTER_NOT_FOUND (hipótese)",
+        "409 WEBHOOK_DEAD_LETTER_ALREADY_REPLAYED (hipótese)"
+      ],
+      "limits": {
+        "rate": "Sem rate limiting nesta fase"
+      },
+      "versioning": "Prefixo /api/v1"
+    },
+    {
+      "name": "Entrega ao cliente",
+      "kind": "http_endpoint",
+      "signature_or_route": "URL HTTPS cadastrada no webhook (outbound)",
+      "method": "POST",
+      "request_example": {
+        "event_id": "7f1c2a9e-3b4d-4e5f-8a6b-1c2d3e4f5a6b",
+        "event_type": "order.status_changed",
+        "timestamp": "2026-11-03T14:32:05.123Z",
+        "order_id": "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9",
+        "order_number": "ORD-000123",
+        "from_status": "PROCESSING",
+        "to_status": "SHIPPED",
+        "customer_id": "3f8a1c2e-5b6d-4e7f-9a0b-1c2d3e4f5a6b",
+        "total_cents": 18000
+      },
+      "response_example": {
+        "received": true
+      },
+      "headers_semantics": [
+        "Content-Type: application/json",
+        "X-Event-Id: UUID do evento, igual em todas as tentativas",
+        "X-Webhook-Id: id do cadastro que gerou o envio",
+        "X-Timestamp: momento do envio em ISO 8601, fora da assinatura",
+        "X-Signature: sha256=<hex> com HMAC-SHA256 do corpo bruto; formato e assinatura dupla no grace period são hipótese"
+      ],
+      "status_semantics": [
+        "Qualquer 2xx: entregue (hipótese)",
+        "Não-2xx, timeout ou erro de rede: falha com retry"
+      ],
+      "limits": {
+        "rate": "Sem rate limiting nesta fase",
+        "payload_size": "Até 64KB (65.536 bytes)",
+        "timeout": "10 segundos"
+      },
+      "versioning": "Pelo event_type order.status_changed; mudança incompatível exige novo event_type (hipótese)"
+    }
+  ],
+  "errors_exceptions_fallback": {
+    "error_matrix": [
+      { "condition": "Webhook inexistente ou removido", "treatment": "404 WEBHOOK_NOT_FOUND (estende AppError, pois NotFoundError fixa NOT_FOUND)" },
+      { "condition": "URL malformada ou não HTTPS", "treatment": "400 com WEBHOOK_INVALID_URL", "notes": "validate() converte ZodError em VALIDATION_ERROR; opção A usa o detalhe, opção B o código no topo (FDD-1)" },
+      { "condition": "customerId do path inexistente", "treatment": "404 WEBHOOK_CUSTOMER_NOT_FOUND", "notes": "hipótese" },
+      { "condition": "events vazio, inválido ou com PENDING", "treatment": "400 com WEBHOOK_INVALID_EVENTS", "notes": "hipótese" },
+      { "condition": "Registro da DLQ inexistente", "treatment": "404 WEBHOOK_DEAD_LETTER_NOT_FOUND", "notes": "hipótese" },
+      { "condition": "Replay repetido", "treatment": "409 WEBHOOK_DEAD_LETTER_ALREADY_REPLAYED (estende ConflictError)", "notes": "hipótese" },
+      { "condition": "Replay por usuário não ADMIN", "treatment": "403 FORBIDDEN via requireRole" },
+      { "condition": "Sem token ou token inválido", "treatment": "401 UNAUTHORIZED via authenticate" },
+      { "condition": "Cliente não respondeu em 10 segundos", "treatment": "WEBHOOK_DELIVERY_TIMEOUT e retry" },
+      { "condition": "Resposta não-2xx", "treatment": "WEBHOOK_DELIVERY_HTTP_ERROR e retry", "notes": "hipótese" },
+      { "condition": "DNS, conexão recusada ou TLS", "treatment": "WEBHOOK_DELIVERY_NETWORK_ERROR e retry", "notes": "hipótese" },
+      { "condition": "Retry 5 falhou", "treatment": "WEBHOOK_RETRIES_EXHAUSTED e DLQ" },
+      { "condition": "Corpo acima de 64KB", "treatment": "WEBHOOK_PAYLOAD_TOO_LARGE e DLQ direto", "notes": "ponto de aplicação em aberto (RFC D5)" },
+      { "condition": "Webhook sem secret no envio", "treatment": "WEBHOOK_SECRET_REQUIRED e DLQ direto", "notes": "uso como salvaguarda é hipótese" },
+      { "condition": "Webhook desativado ou removido com pendentes", "treatment": "WEBHOOK_INACTIVE e DLQ direto", "notes": "hipótese" },
+      { "condition": "Falha ao gravar a outbox em changeStatus", "treatment": "Propaga, rollback e 500 INTERNAL_SERVER_ERROR pelo middleware atual" }
+    ],
+    "resilience_strategies": [
+      "timeouts: 10 segundos por chamada com fetch nativo e AbortSignal.timeout",
+      "retries: 5",
+      "backoff: fixo 1m, 5m, 30m, 2h, 12h",
+      "circuit_breaker: não adotado (não discutido; o backoff espaça as tentativas)",
+      "recuperação de crash: PROCESSING volta a PENDING na partida (hipótese)",
+      "banco indisponível: loga e tenta no próximo tick (hipótese)"
+    ],
+    "fallback_policy": "Falhas definitivas vão para a DLQ persistida, com replay manual por ADMIN. Fallback por email fica fora desta fase. O cliente pode consultar GET /orders/:id para detalhes; usar a consulta para conferir eventos perdidos é hipótese.",
+    "invariants": [
+      "Existe linha na outbox se e somente se a mudança de status commitou",
+      "O event_id nunca muda entre tentativas e replays",
+      "Nenhuma entrega sai sem X-Signature",
+      "Nenhuma entrega sai com corpo acima de 64KB",
+      "O payload gravado é imutável após a inserção",
+      "Todo evento termina em DELIVERED ou na DLQ",
+      "A secret nunca aparece em logs nem em leituras (hipótese)"
+    ]
+  },
+  "observability": {
+    "metrics": [
+      "webhook_outbox_pending_count",
+      "webhook_outbox_oldest_pending_age_seconds",
+      "webhook_delivery_success_ratio",
+      "webhook_delivery_duration_ms (p50 e p95)",
+      "webhook_dead_letter_count",
+      "webhook_events_per_customer_per_minute"
+    ],
+    "logs": {
+      "format": "JSON do Pino com service, env e timestamp ISO; worker usa logger.child({ component: 'webhook-worker' }); secret mascarada via redactPaths (hipótese)",
+      "fields": [
+        "eventId",
+        "webhookId",
+        "orderId",
+        "attempt",
+        "responseStatus",
+        "durationMs",
+        "errorCode",
+        "nextAttemptAt",
+        "deadLetterId",
+        "userId (auditoria do replay)"
+      ]
+    },
+    "tracing": {
+      "spans": [
+        "Sem tracer no projeto; correlação por order_id e horário, eventId estável e X-Event-Id/X-Webhook-Id",
+        "Spans sugeridos se o tracing for adotado: webhook.publish, webhook.worker.tick, webhook.deliver"
+      ],
+      "sampling": "100 por cento dos logs de entrega; métricas sem rótulo por eventId ou orderId"
+    },
+    "dashboards_alerts": [
+      "Painel: backlog, idade do pendente mais antigo, taxa de sucesso, p95 de duração, tamanho da DLQ, eventos por cliente por minuto",
+      "Alerta: idade do pendente mais antigo acima de 10 segundos por alguns minutos",
+      "Alerta: DLQ crescendo",
+      "Alerta: worker sem tick há mais de 30 segundos"
+    ]
+  },
+  "dependencies_compatibility": {
+    "dependencies": [
+      { "component": "Node.js", "min_version": "20", "notes": "fetch, AbortSignal.timeout e crypto nativos" },
+      { "component": "MySQL", "min_version": "8.0", "notes": "tabelas novas na mesma base" },
+      { "component": "Prisma", "min_version": "5.22.0", "notes": "modelos, migration e $transaction" },
+      { "component": "Express", "min_version": "4.21.1", "notes": "rotas novas e Router({ mergeParams: true })" },
+      { "component": "Zod", "min_version": "3.23.8", "notes": "schemas do módulo" },
+      { "component": "Pino", "min_version": "9.5.0", "notes": "logs do módulo e do worker" },
+      { "component": "uuid", "min_version": "11.0.3", "notes": "event_id" },
+      { "component": "Revisão de segurança (Sofia)", "notes": "pelo menos 2 dias úteis antes do deploy" },
+      { "component": "Portal do desenvolvedor (Marcos)", "notes": "at-least-once com deduplicação e integração via API; HMAC e headers são hipótese" }
+    ],
+    "compatibility_guarantees": [
+      "Nenhum endpoint existente muda de contrato; PATCH /orders/:id/status responde como hoje",
+      "Migration apenas aditiva; rollback é parar o worker e remover a chamada de publishWebhookEvent",
+      "Falha ao gravar a outbox passa a impedir a mudança de status, de forma intencional",
+      "Payload público versionado pelo event_type (hipótese)"
+    ]
+  },
+  "acceptance_criteria": [
+    "changeStatus com webhook inscrito gera as linhas PENDING esperadas; transação que falha não gera linhas; falha simulada na inserção desfaz a mudança de status",
+    "Sem webhook ativo inscrito no novo status, nenhuma linha é inserida",
+    "Alterar o pedido após a inserção não altera o payload entregue",
+    "Toda requisição tem Content-Type, X-Event-Id, X-Webhook-Id, X-Timestamp e X-Signature válida sobre o corpo bruto",
+    "Histórico retorna no máximo 100 registros com sucesso ou falha, payload, resposta e tempo",
+    "Com o worker ocioso, primeiro envio em até 2 segundos mais rede, abaixo de 10 segundos",
+    "Cliente que demora mais de 10 segundos gera WEBHOOK_DELIVERY_TIMEOUT e retry agendado",
+    "Cliente que responde 500 recebe tentativas em +1m, +5m, +30m, +2h e +12h e depois o evento está na DLQ",
+    "Replay por ADMIN recoloca o evento como PENDING com o mesmo event_id e audita o usuário; OPERATOR recebe 403",
+    "Reiniciar a API não interrompe o worker; reiniciar o worker com PROCESSING leva a reenvio sem perda",
+    "Payload acima de 64KB não é enviado e gera WEBHOOK_PAYLOAD_TOO_LARGE",
+    "Após rotação, entregas das 24 horas seguintes verificáveis com a secret antiga e a nova; depois só com a nova",
+    "URL http:// recusada com 400; secret ausente de logs e de respostas de leitura",
+    "Cada tentativa gera log de sucesso ou falha com eventId e webhookId; métricas de backlog e idade consultáveis",
+    "Testes atuais de tests/orders.test.ts continuam passando"
+  ],
+  "risks": [
+    {
+      "risk": "Worker para e o backlog estoura a meta de 10 segundos",
+      "probability": "medium",
+      "impact": "Notificações atrasam para todos os clientes",
+      "mitigation": ["Processo dedicado com reinício automático", "Alerta de idade do pendente mais antigo", "Recuperação de PROCESSING na partida"],
+      "contingency_plan": "Reiniciar o worker; eventos seguem PENDING e saem na volta sem perda"
+    },
+    {
+      "risk": "Cliente não deduplica e processa o evento duas vezes",
+      "probability": "medium",
+      "impact": "Ação duplicada no sistema do cliente",
+      "mitigation": ["X-Event-Id estável", "Documentação destacada no portal"],
+      "contingency_plan": "Suporte usa o histórico para mostrar os envios repetidos e o event_id comum"
+    },
+    {
+      "risk": "Vazamento de secret",
+      "probability": "low",
+      "impact": "Terceiro forja entregas para o endpoint",
+      "mitigation": ["Secret por endpoint e rotação com 24 horas", "Redact nos logs", "Revisão de segurança"],
+      "contingency_plan": "Rotacionar de novo ou desativar o webhook"
+    },
+    {
+      "risk": "changeStatus fica mais lento ou falha por causa da outbox",
+      "probability": "low",
+      "impact": "Operação central de pedidos afetada",
+      "mitigation": ["Consulta indexada e uma inserção por webhook inscrito", "Teste de regressão"],
+      "contingency_plan": "Rollback da feature: parar o worker e remover a chamada a publishWebhookEvent"
+    },
+    {
+      "risk": "Outbox cresce sem arquivamento e o polling degrada",
+      "probability": "medium",
+      "impact": "Consultas do worker mais lentas",
+      "mitigation": ["Índices em status e created_at", "Consulta só de PENDING com LIMIT"],
+      "contingency_plan": "Limpeza manual de linhas DELIVERED antigas até o arquivamento ser planejado"
+    },
+    {
+      "risk": "Entrega fora de ordem após retry",
+      "probability": "medium",
+      "impact": "Baixo; clientes não exigiram ordem global",
+      "mitigation": ["Payload com from_status, to_status e timestamp", "Limitação documentada"],
+      "contingency_plan": "Cliente consulta GET /orders/:id para o estado atual"
+    },
+    {
+      "risk": "Sobrecarga do endpoint do cliente sem rate limiting",
+      "probability": "low",
+      "impact": "Endpoint do cliente sobrecarregado em picos",
+      "mitigation": ["Métrica de eventos por cliente por minuto"],
+      "contingency_plan": "Desativar temporariamente o webhook a pedido do cliente e priorizar a decisão de rate limiting"
+    },
+    {
+      "risk": "Qualquer usuário autenticado gerencia webhooks de qualquer customer",
+      "probability": "medium",
+      "impact": "Gestão indevida de webhooks; não há vínculo User e Customer",
+      "mitigation": ["Auditoria pelo log http_request com userId"],
+      "contingency_plan": "Endurecer a autorização quando o vínculo existir"
+    },
+    {
+      "risk": "Prazo de três sprints não comporta a revisão de segurança",
+      "probability": "medium",
+      "impact": "Deploy sem revisão ou atraso",
+      "mitigation": ["Reservar 2 dias úteis da Sofia no fim do plano"],
+      "contingency_plan": "PM renegocia a data com a Atlas"
+    },
+    {
+      "risk": "Bloqueio em fila: clientes lentos atrasam a entrega para todos",
+      "probability": "medium",
+      "impact": "Meta de menos de 10 segundos violada para clientes saudáveis",
+      "mitigation": ["Métricas de idade e duração", "Batch menor", "Concorrência entre webhooks diferentes mantendo a sequência por pedido"],
+      "contingency_plan": "Reduzir WEBHOOK_WORKER_BATCH_SIZE e WEBHOOK_HTTP_TIMEOUT_MS por configuração"
+    },
+    {
+      "risk": "Duas instâncias do worker ao mesmo tempo",
+      "probability": "low",
+      "impact": "Duplicatas e quebra de ordem",
+      "mitigation": ["Reivindicação atômica do lote", "Deploy do tipo para e depois sobe"],
+      "contingency_plan": "Parar uma instância; duplicatas cobertas pelo at-least-once"
+    },
+    {
+      "risk": "SSRF: POST para qualquer URL cadastrada, inclusive interna",
+      "probability": "medium",
+      "impact": "Requisições a localhost, IPs internos ou metadados da infraestrutura",
+      "mitigation": ["Recusar hosts que resolvem para endereços privados, loopback ou link-local (revisão da Sofia)"],
+      "contingency_plan": "Desativar imediatamente o webhook suspeito"
+    }
+  ]
+}

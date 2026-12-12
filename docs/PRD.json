@@ -1,0 +1,528 @@
+{
+  "meta": {
+    "product": "Order Management System (OMS)",
+    "feature": "Sistema de Webhooks de Notificação de Pedidos",
+    "prd_owner": "Marcos (PM)",
+    "version": "1.0"
+  },
+  "context": {
+    "summary": "O OMS vai notificar automaticamente os clientes B2B, por webhook HTTPS assinado, sempre que o status de um pedido mudar. Hoje os clientes fazem polling periódico em GET /orders, o que deixa a integração lenta e cara. As notificações são só de saída, da plataforma para o cliente, e devem chegar em menos de 10 segundos.",
+    "target_audience": [
+      "Clientes B2B integradores, começando por Atlas Comercial, MaxDistribuição e Nova Cargo",
+      "Usuários da plataforma que representam o cliente e gerenciam webhooks pela API com o JWT da plataforma",
+      "Administradores do OMS (role ADMIN), que reprocessam entregas com falha definitiva",
+      "Times de integração e suporte, que diagnosticam entregas pelo histórico"
+    ],
+    "key_use_cases": [
+      "Cliente assina só SHIPPED e DELIVERED e recebe a notificação em menos de 10 segundos, sem consultar GET /orders",
+      "Cliente fica 2 horas fora do ar em manutenção e recebe as notificações do período pelas reentregas automáticas",
+      "Cliente recebe a mesma notificação duas vezes e descarta a duplicata pelo X-Event-Id",
+      "Cliente suspeita de vazamento da secret, pede uma nova e tem 24 horas para migrar",
+      "Cliente consulta as últimas 100 entregas de um webhook para entender uma falha",
+      "ADMIN reprocessa eventos da DLQ depois de uma indisponibilidade longa do cliente, com auditoria",
+      "Cliente usa o order_id da notificação para buscar os itens em GET /orders/:id"
+    ],
+    "deployment_context": {
+      "type": "existing_system",
+      "description": "OMS em produção (Node.js, TypeScript, Express, MySQL via Prisma). A feature entra como novo módulo src/modules/webhooks e um novo processo worker executado por npm run worker, separado da API e na mesma base."
+    },
+    "problems": [
+      {
+        "description": "Risco comercial: a Atlas sinalizou que pode migrar para um concorrente se a feature não for entregue",
+        "impact": "Perda de cliente",
+        "priority": "high"
+      },
+      {
+        "description": "Integração lenta e cara para os clientes, que fazem polling em GET /orders",
+        "impact": "Custo e atraso na integração do cliente",
+        "priority": "high"
+      },
+      {
+        "description": "Clientes precisam ficar atualizando manualmente para saber se algo mudou",
+        "impact": "Experiência ruim",
+        "priority": "medium"
+      }
+    ]
+  },
+  "goals": [
+    {
+      "goal": "Notificar em tempo real",
+      "metric": "Tempo entre a mudança de status e a primeira tentativa de entrega",
+      "target": "Menos de 10 segundos, com o polling contribuindo com até 2 segundos"
+    },
+    {
+      "goal": "Atender os clientes que pediram a feature",
+      "metric": "Clientes solicitantes com webhook ativo recebendo eventos",
+      "target": "3 de 3 (Atlas, MaxDistribuição, Nova Cargo). Hipótese, pendente de validação"
+    },
+    {
+      "goal": "Resistir a indisponibilidades do cliente",
+      "metric": "Janela coberta pelas reentregas automáticas",
+      "target": "Cerca de 15 horas: 5 retries em 1m, 5m, 30m, 2h e 12h"
+    },
+    {
+      "goal": "Não perder notificações",
+      "metric": "Mudanças de status commitadas, com webhook inscrito, sem evento gerado",
+      "target": "0"
+    },
+    {
+      "goal": "Acabar com o polling dos clientes",
+      "metric": "Chamadas a GET /orders dos clientes integrados",
+      "target": "Queda em relação à linha de base. Linha de base e percentual: hipótese, pendente de validação"
+    }
+  ],
+  "scope": {
+    "in_scope": [
+      "Cadastro, listagem, edição e remoção de webhooks por customer, pela API",
+      "Escolha, por webhook, dos status de pedido que geram notificação",
+      "Notificação automática a cada mudança de status de pedido",
+      "Assinatura das notificações e rotação de secret",
+      "Reentrega automática e DLQ com reprocessamento por ADMIN",
+      "Histórico de entregas por webhook",
+      "Documentação de integração no portal do desenvolvedor"
+    ],
+    "out_of_scope": [
+      "Email ao cliente quando o webhook falha repetidamente (próxima fase)",
+      "Dashboard visual para o cliente (projeto do time de frontend)",
+      "Rate limiting de envio por cliente (observar e decidir depois)",
+      "Webhooks inbound",
+      "Ordenação global e múltiplos workers em paralelo",
+      "Garantia exactly-once",
+      "Itens do pedido na notificação",
+      "Arquivamento de eventos antigos",
+      "Restringir quem gerencia webhooks além de usuário autenticado"
+    ]
+  },
+  "functional_requirements": [
+    {
+      "id": "FR-001",
+      "name": "Cadastrar webhook",
+      "description": "O usuário autenticado cadastra, para um customer, um endpoint HTTPS e os status que quer receber. A plataforma gera a secret e a devolve na criação.",
+      "main_flow": [
+        "O usuário envia a URL e a lista de status para o customer indicado no path da requisição (customer no path: hipótese validada pelo responsável do projeto)",
+        "A plataforma valida que a URL é HTTPS e que os status são válidos",
+        "A plataforma gera uma secret exclusiva para o endpoint",
+        "O webhook é salvo como ativo e a resposta traz o cadastro com a secret"
+      ],
+      "alternative_flows": [
+        "Um customer pode ter vários webhooks, cada um com sua secret",
+        "A secret só aparece na criação e na rotação (hipótese, pendente de validação)"
+      ],
+      "known_errors": [
+        "URL que não seja HTTPS é recusada com erro de validação",
+        "Lista de status vazia ou inválida é recusada (hipótese, pendente de validação)",
+        "Customer inexistente gera erro (hipótese, pendente de validação)",
+        "Sem autenticação, acesso negado"
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "FR-002",
+      "name": "Listar webhooks de um customer",
+      "description": "O usuário autenticado consulta os webhooks cadastrados para um customer.",
+      "main_flow": [
+        "O usuário pede a lista de webhooks do customer",
+        "A plataforma devolve os cadastros sem a secret (hipótese, pendente de validação)"
+      ],
+      "alternative_flows": [
+        "Customer sem webhooks recebe lista vazia"
+      ],
+      "known_errors": [
+        "Customer inexistente gera erro (hipótese, pendente de validação)",
+        "Sem autenticação, acesso negado"
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "FR-003",
+      "name": "Editar webhook",
+      "description": "O usuário autenticado altera URL, status de interesse ou estado ativo de um webhook.",
+      "main_flow": [
+        "O usuário envia os campos a alterar",
+        "A plataforma valida e salva",
+        "A alteração vale para as próximas mudanças de status, porque o filtro é aplicado no registro do evento"
+      ],
+      "alternative_flows": [
+        "Ao desativar, os eventos pendentes do webhook não são entregues e ficam registrados como falha (hipótese, pendente de validação)"
+      ],
+      "known_errors": [
+        "Webhook inexistente gera erro",
+        "URL que não seja HTTPS é recusada"
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "FR-004",
+      "name": "Remover webhook",
+      "description": "O usuário autenticado remove um webhook.",
+      "main_flow": [
+        "O usuário pede a remoção",
+        "O webhook deixa de receber notificações"
+      ],
+      "alternative_flows": [
+        "A remoção preserva histórico de entregas e DLQ como evidência (hipótese, pendente de validação)"
+      ],
+      "known_errors": [
+        "Webhook inexistente ou já removido gera erro"
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "FR-005",
+      "name": "Notificar mudança de status com filtro",
+      "description": "Toda mudança de status de um pedido gera notificação para os webhooks ativos do customer que assinam o novo status.",
+      "main_flow": [
+        "Um operador muda o status de um pedido (fluxo atual de changeStatus)",
+        "Na mesma operação, a plataforma registra o evento para cada webhook ativo do customer inscrito no novo status",
+        "Um processo separado envia a notificação em até cerca de 2 segundos"
+      ],
+      "alternative_flows": [
+        "Se nenhum webhook assina o status, nada é gerado",
+        "A criação do pedido não foi discutida e não gera notificação nesta especificação"
+      ],
+      "known_errors": [
+        "Se o evento não puder ser registrado, a mudança de status é desfeita"
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "FR-006",
+      "name": "Conteúdo da notificação",
+      "description": "A notificação traz conteúdo enxuto que reflete o pedido no momento da mudança.",
+      "main_flow": [
+        "No momento da mudança, a plataforma monta o conteúdo: identificador e tipo do evento (order.status_changed), data e hora, identificador e número do pedido, status anterior e novo, customer e valor total",
+        "O conteúdo é guardado e enviado sem alteração em todas as tentativas"
+      ],
+      "alternative_flows": [
+        "Quem precisar dos itens consulta GET /orders/:id com o order_id recebido"
+      ],
+      "known_errors": [
+        "Conteúdo acima de 64KB não é enviado e gera erro, sem truncar"
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "FR-007",
+      "name": "Assinar e identificar cada notificação",
+      "description": "Toda notificação é assinada e identificada para o cliente validar origem, integridade e duplicatas.",
+      "main_flow": [
+        "A plataforma assina o corpo com HMAC-SHA256 e a secret do webhook, no header X-Signature",
+        "Inclui X-Event-Id, X-Webhook-Id e X-Timestamp",
+        "O cliente valida a assinatura e deduplica pelo X-Event-Id"
+      ],
+      "alternative_flows": [
+        "Nas 24 horas após uma rotação, a notificação é verificável com a secret antiga e a nova (mecanismo: hipótese, pendente de validação)"
+      ],
+      "known_errors": [
+        "Notificação sem secret disponível não é enviada (hipótese, pendente de validação)"
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "FR-008",
+      "name": "Reentregar automaticamente",
+      "description": "Se a entrega falhar, a plataforma tenta de novo 5 vezes, após 1 min, 5 min, 30 min, 2 h e 12 h.",
+      "main_flow": [
+        "A tentativa falha (sem resposta em 10 segundos ou cliente indisponível)",
+        "A plataforma agenda a próxima tentativa no intervalo seguinte",
+        "Quando o cliente volta, a notificação é entregue"
+      ],
+      "alternative_flows": [
+        "Se os 5 retries falharem, o evento vai para a DLQ (FR-009)"
+      ],
+      "known_errors": [
+        "Timeout de 10 segundos, erro de rede e resposta sem sucesso contam como falha (sucesso = resposta 2xx: hipótese, pendente de validação)"
+      ],
+      "priority": "high"
+    },
+    {
+      "id": "FR-009",
+      "name": "DLQ e reprocessamento",
+      "description": "Eventos que esgotam as tentativas vão para a DLQ, e um ADMIN pode reprocessá-los.",
+      "main_flow": [
+        "O evento esgotado é guardado na DLQ com conteúdo, motivo e momento da falha",
+        "Um ADMIN pede o reprocessamento",
+        "O evento volta a ser entregue e o log registra quem reprocessou"
+      ],
+      "alternative_flows": [
+        "Falhas que não mudam com novas tentativas vão direto para a DLQ (hipótese, pendente de validação)"
+      ],
+      "known_errors": [
+        "Usuário sem role ADMIN recebe acesso negado",
+        "Registro inexistente ou já reprocessado gera erro (hipótese, pendente de validação)"
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "FR-010",
+      "name": "Consultar histórico de entregas",
+      "description": "O usuário consulta as últimas 100 entregas de um webhook, com sucesso ou falha, conteúdo, resposta e tempo de resposta.",
+      "main_flow": [
+        "O usuário pede o histórico do webhook",
+        "A plataforma devolve até 100 tentativas, das mais recentes para as mais antigas"
+      ],
+      "alternative_flows": [
+        "Webhook sem entregas recebe lista vazia"
+      ],
+      "known_errors": [
+        "Webhook inexistente gera erro"
+      ],
+      "priority": "medium"
+    },
+    {
+      "id": "FR-011",
+      "name": "Rotacionar secret",
+      "description": "O usuário pede uma nova secret. A anterior continua válida por 24 horas e depois expira.",
+      "main_flow": [
+        "O usuário pede a rotação",
+        "A plataforma gera a nova secret e a devolve uma única vez",
+        "Por 24 horas, as duas secrets validam as notificações; depois, só a nova"
+      ],
+      "alternative_flows": [
+        "Nova rotação dentro das 24 horas é permitida e a secret mais antiga expira na hora (hipótese, pendente de validação)"
+      ],
+      "known_errors": [
+        "Webhook inexistente gera erro"
+      ],
+      "priority": "medium"
+    }
+  ],
+  "non_functional_requirements": [
+    {
+      "category": "performance",
+      "specifications": [
+        "Primeira tentativa de entrega em menos de 10 segundos após a mudança de status; ciclo de leitura de 2 segundos",
+        "Timeout de 10 segundos por tentativa",
+        "Notificação de no máximo 64KB",
+        "A notificação nunca é enviada durante a mudança de status"
+      ]
+    },
+    {
+      "category": "availability",
+      "specifications": [
+        "Envio em processo independente da API; reiniciar a API não interrompe as entregas",
+        "Se o processo de envio parar, os eventos aguardam registrados e saem na volta",
+        "Uptime de 99,9 por cento ao mês (hipótese, default do método; não definido na reunião)"
+      ]
+    },
+    {
+      "category": "security",
+      "specifications": [
+        "TLS obrigatório: URLs só HTTPS",
+        "Secret única por webhook, nunca global, com rotação",
+        "Gerenciar webhooks exige autenticação; reprocessar DLQ exige ADMIN",
+        "Revisão de segurança do HMAC e da geração de secret antes do deploy"
+      ]
+    },
+    {
+      "category": "observability",
+      "specifications": [
+        "Logs estruturados com o Pino existente",
+        "Histórico por entrega com sucesso ou falha, conteúdo, resposta e tempo",
+        "Métricas de backlog, idade do evento mais antigo e taxa de sucesso (hipótese, pendente de validação)"
+      ]
+    },
+    {
+      "category": "reliability",
+      "specifications": [
+        "Mudança de status e registro da notificação são atômicos",
+        "Entrega at-least-once com X-Event-Id para deduplicação",
+        "Ordem garantida apenas por pedido, com processo de envio único e sem reentrega pendente"
+      ]
+    },
+    {
+      "category": "compatibility",
+      "specifications": [
+        "API REST JSON sob /api/v1; nenhum endpoint existente muda de contrato",
+        "Sem infraestrutura nova; reuso de MySQL, Prisma, Pino, AppError e Zod"
+      ]
+    },
+    {
+      "category": "compliance",
+      "specifications": [
+        "Trilha de auditoria de todo reprocessamento da DLQ com o usuário que executou"
+      ]
+    },
+    {
+      "category": "accessibility",
+      "specifications": [
+        "Não se aplica: a feature não tem frontend e o dashboard visual está fora de escopo"
+      ]
+    }
+  ],
+  "architecture": {
+    "approach": "Extensão do sistema existente (monólito modular) com comunicação assíncrona pelo padrão Outbox no MySQL, sem fila externa. O evento é registrado na mesma transação da mudança de status, e um worker separado faz polling a cada 2 segundos e entrega por HTTPS.",
+    "components": [
+      "Módulo src/modules/webhooks (novo) com controller, service, repository, routes e schemas",
+      "Função publishWebhookEvent(tx, order, fromStatus, toStatus) chamada dentro de changeStatus",
+      "Worker src/worker.ts (novo) executado por npm run worker, com PrismaClient próprio",
+      "Tabelas webhook_outbox e webhook_dead_letter, configuração e histórico no MySQL existente"
+    ],
+    "integrations": [
+      "OrderService.changeStatus em src/modules/orders/order.service.ts",
+      "Endpoints HTTPS dos clientes B2B",
+      "Autenticação e requireRole (src/middlewares/auth.middleware.ts), erros AppError e logger Pino"
+    ]
+  },
+  "decisions_tradeoffs": [
+    {
+      "decision": "Registrar o evento na mesma transação da mudança de status (Outbox no MySQL)",
+      "justification": "Envio síncrono travaria pedidos por causa de clientes lentos; fila externa seria infraestrutura nova para um time pequeno",
+      "trade_off": "Falha ao registrar bloqueia a mudança de status e a tabela cresce sem arquivamento"
+    },
+    {
+      "decision": "Envio por processo separado com polling de 2 segundos",
+      "justification": "MySQL não notifica processos externos e um restart da API não pode derrubar a entrega",
+      "trade_off": "Até 2 segundos de espera e um único processo de envio, sem escala horizontal"
+    },
+    {
+      "decision": "5 reentregas em cerca de 15 horas e depois DLQ com replay por ADMIN",
+      "justification": "Cobre manutenções longas sem deixar eventos pendurados para sempre",
+      "trade_off": "Atraso de até cerca de 15 horas, reprocessamento manual e possível perda de ordem durante reentregas"
+    },
+    {
+      "decision": "HMAC-SHA256 com secret por webhook e rotação de 24 horas",
+      "justification": "Cliente precisa validar origem e integridade, e um vazamento não pode afetar todos",
+      "trade_off": "Mais estado sensível guardado de forma recuperável e mais lógica de rotação"
+    },
+    {
+      "decision": "Entrega at-least-once com X-Event-Id",
+      "justification": "Padrão de mercado; exactly-once exigiria coordenação dos dois lados",
+      "trade_off": "O cliente precisa deduplicar"
+    },
+    {
+      "decision": "Reuso máximo dos padrões do projeto",
+      "justification": "Manutenção barata e revisão simples para um time pequeno",
+      "trade_off": "Herda limitações atuais, como a falta de vínculo entre usuário e customer"
+    },
+    {
+      "decision": "Conteúdo como foto do momento da mudança, sem itens",
+      "justification": "O evento deve refletir o estado de quando o status mudou e o payload deve ser enxuto",
+      "trade_off": "O cliente faz uma chamada extra para obter os itens"
+    }
+  ],
+  "dependencies": [
+    {
+      "type": "organizational",
+      "title": "Revisão de segurança",
+      "description": "Sofia revisa o código de HMAC e de geração de secret antes do deploy"
+    },
+    {
+      "type": "organizational",
+      "title": "Revisão do documento de design",
+      "description": "Larissa conduz sessão com Bruno e Diego para revisar o design antes de codar"
+    },
+    {
+      "type": "organizational",
+      "title": "Portal do desenvolvedor",
+      "description": "Marcos documenta at-least-once com deduplicação por X-Event-Id e integração via API; incluir a verificação do HMAC é hipótese, pendente de validação"
+    },
+    {
+      "type": "organizational",
+      "title": "Alinhamento com os clientes",
+      "description": "Marcos confirma a entrega com a Atlas e atualiza os demais clientes"
+    },
+    {
+      "type": "external",
+      "title": "Preparação dos clientes",
+      "description": "Clientes B2B precisam de endpoint HTTPS, validação de assinatura e deduplicação por X-Event-Id"
+    },
+    {
+      "type": "technical",
+      "title": "Fluxo de mudança de status existente",
+      "description": "A feature depende da transação de changeStatus em src/modules/orders/order.service.ts, que recebe a chamada de publicação"
+    }
+  ],
+  "risks": [
+    {
+      "risk": "Perda de cliente (Atlas) por atraso na entrega",
+      "probability": "medium",
+      "impact": "Alto: a Atlas pode migrar para o concorrente",
+      "mitigation": [
+        "Plano de entregas incremental: outbox e DLQ, depois worker e retry, depois CRUD, integração e testes",
+        "Alinhamento do PM com os clientes"
+      ],
+      "contingency_plan": "PM renegocia com a Atlas apresentando o plano de entregas (hipótese, pendente de validação)"
+    },
+    {
+      "risk": "Cliente processa a mesma notificação duas vezes",
+      "probability": "medium",
+      "impact": "Médio: ação duplicada no sistema do cliente",
+      "mitigation": [
+        "X-Event-Id em toda notificação",
+        "Documentação destacada no portal"
+      ],
+      "contingency_plan": "Suporte usa o histórico de entregas para mostrar os envios repetidos e o identificador comum (hipótese, pendente de validação)"
+    },
+    {
+      "risk": "Vazamento de secret pelo cliente",
+      "probability": "low",
+      "impact": "Alto: terceiro pode forjar notificações para aquele endpoint",
+      "mitigation": [
+        "Secret por webhook",
+        "Rotação com 24 horas de validade da anterior",
+        "Revisão de segurança"
+      ],
+      "contingency_plan": "Rotacionar de novo ou desativar o webhook (hipótese, pendente de validação)"
+    },
+    {
+      "risk": "Atraso acima de 10 segundos com o envio parado ou ocupado por clientes lentos",
+      "probability": "medium",
+      "impact": "Alto: meta de tempo real violada para todos os clientes",
+      "mitigation": [
+        "Processo de envio dedicado",
+        "Monitorar a idade do evento pendente mais antigo (hipótese, pendente de validação)"
+      ],
+      "contingency_plan": "Reiniciar o processo de envio e ajustar por configuração o tamanho do lote e o timeout; eventos aguardam sem perda (hipótese, pendente de validação)"
+    },
+    {
+      "risk": "Excesso de chamadas a um cliente em picos de mudança de status",
+      "probability": "low",
+      "impact": "Médio: sobrecarga do endpoint do cliente",
+      "mitigation": [
+        "Medir eventos por cliente por minuto para embasar a decisão adiada de rate limiting"
+      ],
+      "contingency_plan": "Desativar temporariamente o webhook a pedido do cliente e priorizar a decisão de rate limiting (hipótese, pendente de validação)"
+    },
+    {
+      "risk": "Qualquer usuário autenticado gerencia webhooks de qualquer customer",
+      "probability": "medium",
+      "impact": "Médio: não há vínculo entre usuário e customer no modelo de dados",
+      "mitigation": [
+        "Auditoria pelo log de requisições, que já registra o usuário"
+      ],
+      "contingency_plan": "Endurecer a autorização quando existir o vínculo entre usuário e customer"
+    },
+    {
+      "risk": "Revisão de segurança não concluída antes do deploy",
+      "probability": "medium",
+      "impact": "Alto: deploy sem revisão ou atraso na entrega",
+      "mitigation": [
+        "Reservar a revisão da Sofia no fim do plano de entregas"
+      ],
+      "contingency_plan": "Adiar o deploy até a revisão terminar e comunicar o cliente (hipótese, pendente de validação)"
+    }
+  ],
+  "acceptance_criteria": [
+    "Pedido que passa para um status assinado gera, em menos de 10 segundos, notificação assinada no endpoint HTTPS do webhook",
+    "Pedido que passa para um status não assinado não gera notificação",
+    "Cadastro de URL http:// é recusado com erro de validação",
+    "Com o endpoint fora do ar, há novas tentativas em 1m, 5m, 30m, 2h e 12h; esgotadas, o evento aparece na DLQ com motivo e horário",
+    "Reprocessamento por ADMIN volta a entregar o evento e registra quem executou; usuário que não é ADMIN recebe acesso negado",
+    "Após uma rotação, as notificações das 24 horas seguintes são verificáveis com a secret antiga e a nova; depois, só com a nova",
+    "Histórico mostra até 100 entregas com sucesso ou falha, conteúdo, resposta e tempo",
+    "Mudança de status que falha não gera notificação; se a notificação não puder ser registrada, a mudança de status não acontece",
+    "A mesma notificação entregue mais de uma vez traz o mesmo X-Event-Id",
+    "Reiniciar a API não interrompe as entregas"
+  ],
+  "testing_validation": {
+    "test_types": [
+      "Testes unitários: montagem do conteúdo, assinatura HMAC, calendário de reentregas, limite de 64KB e filtro de status (Vitest)",
+      "Testes de integração da API: CRUD, rotação, histórico, replay ADMIN e OPERATOR, recusa de http:// (Vitest e Supertest)",
+      "Testes de integração com pedidos: atomicidade entre mudança de status e registro e regressão dos testes atuais, com banco real",
+      "Testes ponta a ponta do worker com servidor HTTP falso que responde 2xx, 5xx ou demora mais de 10 segundos (hipótese, pendente de validação)",
+      "Teste de segurança: revisão de código da Sofia para HMAC, geração e armazenamento da secret e rotação"
+    ],
+    "strategy": "Revisão do design com Larissa, Bruno e Diego antes de codar; revisão de segurança antes do deploy; homologação com Atlas, MaxDistribuição e Nova Cargo para verificar a meta de adoção (hipótese, pendente de validação)."
+  }
+}
