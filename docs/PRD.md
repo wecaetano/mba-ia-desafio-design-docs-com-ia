@@ -310,7 +310,7 @@ Performance
 Disponibilidade
 - O envio roda num processo independente da API. Reiniciar a API não interrompe as entregas ([09:11] Diego).
 - Se o processo de envio parar, os eventos aguardam registrados e saem na volta, sem perda ([09:06] Diego).
-- Meta numérica de uptime: não definida na reunião. Hipótese, pendente de validação: 99,9 por cento ao mês, o default do método do curso para sistemas voltados a cliente externo.
+- Meta numérica de uptime: não definida na reunião. Precisa ser definida com o time antes do deploy.
 
 Segurança e autorização
 - TLS obrigatório: URLs só HTTPS ([09:23] Sofia).

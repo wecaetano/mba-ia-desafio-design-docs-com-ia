@@ -15,8 +15,8 @@ A parte difícil não foi gerar texto, e sim **controlar o que a IA escreve**. A
 | Ferramenta | Papel |
 |---|---|
 | **Claude Code** (extensão do VS Code, modelo Claude Opus 5.5) | Ferramenta principal: leu o código e a transcrição, gerou os documentos, fez revisões críticas e escreveu os scripts de verificação |
-| **Prompt de FDD do curso** ("Prompt para geração de um FDD") | Esqueleto de seções do FDD: contratos, invariantes, dashboards, riscos com plano de contingência |
-| **Prompt de entrevista de PRD do curso** ("Prompt de Entrevista para Gerar PRD") | Esqueleto do PRD: requisitos com fluxo, exceções, erros e prioridade; requisitos não funcionais por categoria; arquitetura |
+| **Prompt de FDD do curso** ([Prompt para geração de um FDD](https://devfullcycle.notion.site/Prompt-para-gera-o-de-um-FDD-29f1423c03888050adf3f00cf08646f2)) | Esqueleto de seções do FDD: contratos, invariantes, dashboards, riscos com plano de contingência |
+| **Prompt de entrevista de PRD do curso** ([Prompt de Entrevista para Gerar PRD](https://devfullcycle.notion.site/Prompt-de-Entrevista-para-Gerar-PRD-para-desenvolvimento-de-Feature-2971423c038880f9bd94f3b46de9dd56)) | Esqueleto do PRD: requisitos com fluxo, exceções, erros e prioridade; requisitos não funcionais por categoria; arquitetura |
 | **Scripts Python gerados com a IA** | Verificação automática: citações contra a transcrição, caminhos contra o repositório, links, e geração do tracker com validação |
 
 ## Workflow adotado
@@ -98,6 +98,18 @@ O FDD final deve ser renderizado exatamente no formato definido em
   comportamento da feature.
 ```
 
+Trecho do prompt de PRD:
+
+```text
+O PRD final deve ser renderizado exatamente no formato definido em
+"Esqueleto de PRD (modelo de saída)", em português.
+[...]
+- Se algo estiver em dúvida, marque como hipótese.
+[...]
+- Requisitos funcionais com fluxo principal, variações, erros previstos e prioridade.
+- Riscos com probabilidade, impacto, mitigação e plano de contingência.
+```
+
 Adaptações feitas para o desafio:
 
 - "hipótese" virou "proposta, pendente de validação" no FDD, sempre com a fala de origem;
@@ -106,7 +118,7 @@ Adaptações feitas para o desafio:
 
 ## Iterações e ajustes
 
-Foram **11 iterações registradas** depois da contextualização. As que mais mudaram o resultado:
+Foram **12 iterações registradas** depois da contextualização. As que mais mudaram o resultado:
 
 1. **A IA tomou decisões que a reunião não tomou.**
    - *O que estava errado:* os ADRs traziam como decisão a assinatura dupla no grace period, o limite de 64KB checado no worker e uma linha de outbox por webhook. Nada disso foi dito na reunião.
@@ -126,7 +138,7 @@ Foram **11 iterações registradas** depois da contextualização. As que mais m
    - O `NotFoundError` do projeto fixa o código `NOT_FOUND`, então `WEBHOOK_NOT_FOUND` precisa estender `AppError`.
    - O middleware `validate()` transforma todo erro de Zod em `VALIDATION_ERROR`. Isso cria uma tensão entre a fala da Sofia ([09:23], HTTPS validado no Zod) e a do Bruno ([09:28], código `WEBHOOK_INVALID_URL`). As duas opções foram documentadas, sem escolher uma às escondidas.
 
-5. **Formato do curso.** Comparados com os prompts do professor, o FDD não tinha invariantes nem plano de contingência, e o PRD não tinha fluxo, erros e prioridade por requisito. Os dois foram reestruturados. O que o template pedia e a reunião não deu, como prioridades e meta de disponibilidade, ficou marcado como hipótese.
+5. **Formato do curso.** Comparados com os prompts do professor, o FDD não tinha invariantes nem plano de contingência, e o PRD não tinha fluxo, erros e prioridade por requisito. Os dois foram reestruturados. O que o template pedia e a reunião não deu, como as prioridades dos requisitos, ficou marcado como hipótese. A meta de disponibilidade sugerida pelo template foi retirada, porque nenhuma fala da reunião a sustentava.
 
 **Lição principal:** a verificação automática pega alucinação de fonte; só a leitura crítica pega alucinação de lógica. Foram necessárias as duas.
 

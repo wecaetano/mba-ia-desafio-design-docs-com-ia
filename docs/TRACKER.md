@@ -15,14 +15,14 @@ Este tracker liga cada item registrado nos documentos da feature **Sistema de We
 
 | Indicador | Valor |
 |---|---|
-| Linhas | 491 |
-| Fonte = TRANSCRICAO, com `[hh:mm] Nome` validado contra a transcrição | 417 (84.9%) |
+| Linhas | 490 |
+| Fonte = TRANSCRICAO, com `[hh:mm] Nome` validado contra a transcrição | 416 (84.9%) |
 | Fonte = CODIGO, com caminho existente no repositório | 74 (15.1%) |
 | Itens sem origem identificável | 0 |
 
 | Documento | Linhas |
 |---|---|
-| `docs/PRD.md` | 132 |
+| `docs/PRD.md` | 131 |
 | `docs/RFC.md` | 44 |
 | `docs/FDD.md` | 221 |
 | `docs/adrs/ADR-001-outbox-no-mysql.md` | 11 |
@@ -35,7 +35,7 @@ Este tracker liga cada item registrado nos documentos da feature **Sistema de We
 
 | Tipo | Linhas |
 |---|---|
-| Premissa derivada | 106 |
+| Premissa derivada | 105 |
 | Decisão | 76 |
 | Questão em aberto | 41 |
 | Requisito Não Funcional | 28 |
@@ -129,7 +129,6 @@ Este tracker liga cada item registrado nos documentos da feature **Sistema de We
 | PRD-NFR-04 | `docs/PRD.md` | Requisito Não Funcional | Performance: nunca enviar durante a mudança de status | TRANSCRICAO | [09:04] Bruno |
 | PRD-NFR-05 | `docs/PRD.md` | Requisito Não Funcional | Disponibilidade: processo independente da API | TRANSCRICAO | [09:11] Diego |
 | PRD-NFR-06 | `docs/PRD.md` | Requisito Não Funcional | Disponibilidade: eventos aguardam sem perda se o envio parar | TRANSCRICAO | [09:06] Diego |
-| PRD-NFR-07 | `docs/PRD.md` | Premissa derivada | Disponibilidade: 99,9% ao mês (hipótese, default do curso) | TRANSCRICAO | [09:11] Diego |
 | PRD-NFR-08 | `docs/PRD.md` | Requisito Não Funcional | Segurança: TLS obrigatório | TRANSCRICAO | [09:23] Sofia |
 | PRD-NFR-09 | `docs/PRD.md` | Requisito Não Funcional | Segurança: secret única por webhook | TRANSCRICAO | [09:21] Sofia |
 | PRD-NFR-10 | `docs/PRD.md` | Requisito Não Funcional | Autorização: CRUD autenticado; replay ADMIN | TRANSCRICAO | [09:37] Sofia |

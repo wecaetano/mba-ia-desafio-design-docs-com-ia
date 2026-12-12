@@ -302,7 +302,7 @@
       "specifications": [
         "Envio em processo independente da API; reiniciar a API não interrompe as entregas",
         "Se o processo de envio parar, os eventos aguardam registrados e saem na volta",
-        "Uptime de 99,9 por cento ao mês (hipótese, default do método; não definido na reunião)"
+        "Meta numérica de uptime não definida na reunião; a definir com o time"
       ]
     },
     {
